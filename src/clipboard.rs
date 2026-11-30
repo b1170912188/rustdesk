@@ -2,6 +2,11 @@
 use arboard::{ClipboardData, ClipboardFormat};
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+use clipboard::platform::unix::macos::{
+    general_pasteboard_file_url_ownership, general_pasteboard_inspect_file_urls, FileUrlInspection,
+    FileUrlOwnership,
+};
 use hbb_common::{bail, log, ResultType};
 use base::message_proto::*;
 use std::{
@@ -409,28 +414,20 @@ impl ClipboardContext {
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
         let _lock = ARBOARD_MTX.lock().unwrap();
-        let data = self.get_formats(formats)?;
-        if data.is_empty() {
-            return Ok(data);
+        #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+        {
+            filter_formats_with(
+                formats,
+                side,
+                force,
+                general_pasteboard_inspect_file_urls,
+                |fmts| self.get_formats(fmts),
+            )
         }
-        if !force {
-            for c in data.iter() {
-                if let ClipboardData::Special((s, d)) = c {
-                    if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT && side.is_owner(d) {
-                        return Ok(vec![]);
-                    }
-                }
-            }
+        #[cfg(not(all(feature = "unix-file-copy-paste", target_os = "macos")))]
+        {
+            filter_clipboard_data(self.get_formats(formats)?, side, force)
         }
-        Ok(data
-            .into_iter()
-            .filter(|c| match c {
-                ClipboardData::Special((s, _)) => s != RUSTDESK_CLIPBOARD_OWNER_FORMAT,
-                // Skip synchronizing empty text to the remote clipboard
-                ClipboardData::Text(text) => !text.is_empty(),
-                _ => true,
-            })
-            .collect())
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -512,37 +509,127 @@ impl ClipboardContext {
     #[cfg(feature = "unix-file-copy-paste")]
     fn try_empty_clipboard_files(&mut self, side: ClipboardSide) {
         let _lock = ARBOARD_MTX.lock().unwrap();
-        if let Ok(data) = self.get_formats(&[ClipboardFormat::FileUrl]) {
-            let urls = Self::get_file_urls_set_by_rustdesk(data, side);
-            if !urls.is_empty() {
-                // FIXME:
-                // The host-side clear file clipboard `let _ = self.inner.clear();`,
-                // does not work on KDE Plasma for the installed version.
+        #[cfg(target_os = "macos")]
+        let should_clear = should_clear_macos_clipboard_files(
+            side,
+            general_pasteboard_file_url_ownership(),
+            || self.get_formats(&[ClipboardFormat::FileUrl]),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let should_clear = self
+            .get_formats(&[ClipboardFormat::FileUrl])
+            .map(|data| !Self::get_file_urls_set_by_rustdesk(data, side).is_empty())
+            .unwrap_or(false);
+        if should_clear {
+            // FIXME:
+            // The host-side clear file clipboard `let _ = self.inner.clear();`,
+            // does not work on KDE Plasma for the installed version.
 
-                // Don't use `base::platform::linux::is_kde()` here.
-                // It's not correct in the server process.
-                #[cfg(target_os = "linux")]
-                let is_kde_x11 = base::platform::linux::is_kde_session()
-                    && crate::platform::linux::is_x11();
-                #[cfg(target_os = "macos")]
-                let is_kde_x11 = false;
-                let clear_holder_text = if is_kde_x11 {
-                    "RustDesk placeholder to clear the file clipboard"
-                } else {
-                    ""
+            // Don't use `base::platform::linux::is_kde()` here.
+            // It's not correct in the server process.
+            #[cfg(target_os = "linux")]
+            let is_kde_x11 = base::platform::linux::is_kde_session()
+                && crate::platform::linux::is_x11();
+            #[cfg(target_os = "macos")]
+            let is_kde_x11 = false;
+            let clear_holder_text = if is_kde_x11 {
+                "RustDesk placeholder to clear the file clipboard"
+            } else {
+                ""
+            }
+            .to_string();
+            self.inner
+                .set_formats(&[
+                    ClipboardData::Text(clear_holder_text),
+                    ClipboardData::Special((
+                        RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
+                        side.get_owner_data(),
+                    )),
+                ])
+                .ok();
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn filter_clipboard_data(
+    data: Vec<ClipboardData>,
+    side: ClipboardSide,
+    force: bool,
+) -> ResultType<Vec<ClipboardData>> {
+    if data.is_empty() {
+        return Ok(data);
+    }
+    if !force {
+        for c in data.iter() {
+            if let ClipboardData::Special((s, d)) = c {
+                if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT && side.is_owner(d) {
+                    return Ok(vec![]);
                 }
-                .to_string();
-                self.inner
-                    .set_formats(&[
-                        ClipboardData::Text(clear_holder_text),
-                        ClipboardData::Special((
-                            RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
-                            side.get_owner_data(),
-                        )),
-                    ])
-                    .ok();
             }
         }
+    }
+    Ok(data
+        .into_iter()
+        .filter(|c| match c {
+            ClipboardData::Special((s, _)) => s != RUSTDESK_CLIPBOARD_OWNER_FORMAT,
+            // Skip synchronizing empty text to the remote clipboard
+            ClipboardData::Text(text) => !text.is_empty(),
+            _ => true,
+        })
+        .collect())
+}
+
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+fn filter_formats_with(
+    formats: &[ClipboardFormat],
+    side: ClipboardSide,
+    force: bool,
+    inspect_file_urls: impl FnOnce() -> FileUrlInspection,
+    read_formats: impl FnOnce(&[ClipboardFormat]) -> ResultType<Vec<ClipboardData>>,
+) -> ResultType<Vec<ClipboardData>> {
+    let requests_file_url = formats
+        .iter()
+        .any(|f| matches!(f, ClipboardFormat::FileUrl));
+    if !requests_file_url {
+        return filter_clipboard_data(read_formats(formats)?, side, force);
+    }
+
+    let inspection = inspect_file_urls();
+    if inspection.ownership == FileUrlOwnership::None {
+        return filter_clipboard_data(read_formats(formats)?, side, force);
+    }
+
+    // Never pass ClipboardFormat::FileUrl to arboard when any RustDesk lazy item is present,
+    // while still preserving unrelated formats and external file URLs.
+    let non_file_formats: Vec<ClipboardFormat<'_>> = formats
+        .iter()
+        .filter(|f| !matches!(f, ClipboardFormat::FileUrl))
+        .cloned()
+        .collect();
+    let mut data = if non_file_formats.is_empty() {
+        vec![]
+    } else {
+        read_formats(&non_file_formats)?
+    };
+    if inspection.ownership == FileUrlOwnership::Mixed && !inspection.external_urls.is_empty() {
+        data.push(ClipboardData::FileUrl(inspection.external_urls));
+    }
+    filter_clipboard_data(data, side, force)
+}
+
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+fn should_clear_macos_clipboard_files(
+    side: ClipboardSide,
+    ownership: FileUrlOwnership,
+    read_file_urls: impl FnOnce() -> ResultType<Vec<ClipboardData>>,
+) -> bool {
+    match ownership {
+        FileUrlOwnership::RustDeskOnly => true,
+        FileUrlOwnership::Mixed => false,
+        FileUrlOwnership::None => read_file_urls()
+            .map(|data| !ClipboardContext::get_file_urls_set_by_rustdesk(data, side).is_empty())
+            .unwrap_or(false),
     }
 }
 
@@ -843,6 +930,213 @@ mod rgba_tests {
         assert_eq!(valid_rgba_dimensions(i32::MAX, i32::MAX, 4), None);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(valid_rgba_dimensions(i32::MAX, 2, 0), None);
+    }
+}
+
+#[cfg(all(test, feature = "unix-file-copy-paste", target_os = "macos"))]
+mod macos_file_url_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn inspection(ownership: FileUrlOwnership, external_urls: Vec<String>) -> FileUrlInspection {
+        FileUrlInspection {
+            ownership,
+            external_urls,
+        }
+    }
+
+    #[test]
+    fn rustdesk_owned_file_url_skips_file_url_read_while_preserving_unrelated_formats() {
+        for force in [false, true] {
+            let requested_file_url = Cell::new(false);
+            let res = filter_formats_with(
+                SUPPORTED_FORMATS,
+                ClipboardSide::Client,
+                force,
+                || inspection(FileUrlOwnership::RustDeskOnly, vec![]),
+                |fmts| {
+                    requested_file_url
+                        .set(fmts.iter().any(|f| matches!(f, ClipboardFormat::FileUrl)));
+                    Ok(vec![ClipboardData::Text("unrelated".to_string())])
+                },
+            )
+            .unwrap();
+            assert!(
+                !requested_file_url.get(),
+                "force={force} must not request FileUrl"
+            );
+            assert!(matches!(
+                res.as_slice(),
+                [ClipboardData::Text(text)] if text == "unrelated"
+            ));
+        }
+
+        // File-only polling for RustDeskOnly does not request FileUrl and returns empty.
+        let file_poll_requested_file_url = Cell::new(false);
+        let file_res = filter_formats_with(
+            &[
+                ClipboardFormat::FileUrl,
+                ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+            ],
+            ClipboardSide::Host,
+            false,
+            || inspection(FileUrlOwnership::RustDeskOnly, vec![]),
+            |fmts| {
+                file_poll_requested_file_url
+                    .set(fmts.iter().any(|f| matches!(f, ClipboardFormat::FileUrl)));
+                Ok(vec![])
+            },
+        )
+        .unwrap();
+        assert!(!file_poll_requested_file_url.get());
+        assert!(file_res.is_empty());
+    }
+
+    #[test]
+    fn mixed_ownership_reads_external_files_and_unrelated_formats_without_file_url_read() {
+        let external_urls = vec!["/Users/test/external.txt".to_string()];
+        let requested_file_url = Cell::new(false);
+        let res = filter_formats_with(
+            SUPPORTED_FORMATS,
+            ClipboardSide::Host,
+            false,
+            || inspection(FileUrlOwnership::Mixed, external_urls.clone()),
+            |fmts| {
+                requested_file_url
+                    .set(fmts.iter().any(|f| matches!(f, ClipboardFormat::FileUrl)));
+                Ok(vec![ClipboardData::Text("companion".to_string())])
+            },
+        )
+        .unwrap();
+        assert!(!requested_file_url.get());
+        assert!(res
+            .iter()
+            .any(|c| matches!(c, ClipboardData::Text(t) if t == "companion")));
+        assert!(res
+            .iter()
+            .any(|c| matches!(c, ClipboardData::FileUrl(urls) if urls == &external_urls)));
+    }
+
+    #[test]
+    fn external_files_and_unmarked_items_retain_normal_behavior() {
+        let external_urls = vec!["/Users/test/report.pdf".to_string()];
+        let res = filter_formats_with(
+            &[
+                ClipboardFormat::FileUrl,
+                ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+            ],
+            ClipboardSide::Client,
+            false,
+            || inspection(FileUrlOwnership::None, vec![]),
+            |_| Ok(vec![ClipboardData::FileUrl(external_urls.clone())]),
+        )
+        .unwrap();
+        assert!(matches!(
+            res.as_slice(),
+            [ClipboardData::FileUrl(urls)] if urls == &external_urls
+        ));
+
+        // Text with RustDesk owner marker: skipped when force=false, read when force=true.
+        let skipped = filter_formats_with(
+            SUPPORTED_FORMATS,
+            ClipboardSide::Client,
+            false,
+            || inspection(FileUrlOwnership::None, vec![]),
+            |_| {
+                Ok(vec![
+                    ClipboardData::Text("copied".to_string()),
+                    ClipboardData::Special((
+                        RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_string(),
+                        ClipboardSide::Host.get_owner_data(),
+                    )),
+                ])
+            },
+        )
+        .unwrap();
+        assert!(skipped.is_empty());
+
+        let forced = filter_formats_with(
+            SUPPORTED_FORMATS,
+            ClipboardSide::Client,
+            true,
+            || inspection(FileUrlOwnership::None, vec![]),
+            |_| {
+                Ok(vec![
+                    ClipboardData::Text("copied".to_string()),
+                    ClipboardData::Special((
+                        RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_string(),
+                        ClipboardSide::Host.get_owner_data(),
+                    )),
+                ])
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            forced.as_slice(),
+            [ClipboardData::Text(text)] if text == "copied"
+        ));
+
+        // Queries without FileUrl do not consult file-url ownership.
+        let ownership_checked = Cell::new(false);
+        let text_only = filter_formats_with(
+            &[ClipboardFormat::Text],
+            ClipboardSide::Client,
+            false,
+            || {
+                ownership_checked.set(true);
+                inspection(FileUrlOwnership::RustDeskOnly, vec![])
+            },
+            |_| Ok(vec![ClipboardData::Text("plain".to_string())]),
+        )
+        .unwrap();
+        assert!(!ownership_checked.get());
+        assert!(matches!(
+            text_only.as_slice(),
+            [ClipboardData::Text(text)] if text == "plain"
+        ));
+    }
+
+    #[test]
+    fn clipboard_clearing_recognizes_rustdesk_items_without_reading_file_url() {
+        let read_called = Cell::new(false);
+        assert!(should_clear_macos_clipboard_files(
+            ClipboardSide::Client,
+            FileUrlOwnership::RustDeskOnly,
+            || {
+                read_called.set(true);
+                Ok(vec![])
+            },
+        ));
+        assert!(!read_called.get());
+
+        let mixed_read_called = Cell::new(false);
+        assert!(!should_clear_macos_clipboard_files(
+            ClipboardSide::Client,
+            FileUrlOwnership::Mixed,
+            || {
+                mixed_read_called.set(true);
+                Ok(vec![])
+            },
+        ));
+        assert!(!mixed_read_called.get());
+
+        assert!(!should_clear_macos_clipboard_files(
+            ClipboardSide::Client,
+            FileUrlOwnership::None,
+            || Ok(vec![ClipboardData::FileUrl(vec![
+                "/Users/test/external.txt".to_string()
+            ])]),
+        ));
+
+        assert!(should_clear_macos_clipboard_files(
+            ClipboardSide::Client,
+            FileUrlOwnership::None,
+            || Ok(vec![ClipboardData::FileUrl(vec![format!(
+                "//tmp/{}{}",
+                clipboard::platform::unix::macos::pasteboard_context::TEMP_FILE_PREFIX,
+                uuid::Uuid::new_v4()
+            )])]),
+        ));
     }
 }
 
