@@ -1,5 +1,5 @@
 use super::{
-    item_data_provider::create_pasteboard_file_url_provider,
+    item_data_provider::{create_pasteboard_file_url_provider, PasteboardFileUrlProvider},
     paste_observer::PasteObserver,
     paste_task::{FileContentsResponse, PasteTask},
 };
@@ -11,8 +11,8 @@ use crate::{
 };
 use hbb_common::{allow_err, bail, log, ResultType};
 use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
-use objc2_foundation::{NSArray, NSString};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
     io,
     path::Path,
@@ -29,6 +29,182 @@ lazy_static::lazy_static! {
 }
 
 pub const TEMP_FILE_PREFIX: &str = ".rustdesk_";
+pub const RUSTDESK_FILE_URL_OWNER_FORMAT: &str = "com.rustdesk.file-url-owner";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileUrlOwnership {
+    None,
+    Mixed,
+    RustDeskOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUrlInspection {
+    pub ownership: FileUrlOwnership,
+    pub external_urls: Vec<String>,
+}
+
+pub fn classify_pasteboard_item_types<I, S>(items: I, file_url_type: &str) -> FileUrlOwnership
+where
+    I: IntoIterator,
+    I::Item: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut has_rustdesk = false;
+    let mut has_external = false;
+    for types in items {
+        let mut has_file_url = false;
+        let mut has_owner_marker = false;
+        for ty in types {
+            let ty = ty.as_ref();
+            if ty == file_url_type {
+                has_file_url = true;
+            } else if ty == RUSTDESK_FILE_URL_OWNER_FORMAT {
+                has_owner_marker = true;
+            }
+        }
+        if has_file_url {
+            if has_owner_marker {
+                has_rustdesk = true;
+            } else {
+                has_external = true;
+            }
+        }
+    }
+    match (has_rustdesk, has_external) {
+        (true, false) => FileUrlOwnership::RustDeskOnly,
+        (true, true) => FileUrlOwnership::Mixed,
+        (false, _) => FileUrlOwnership::None,
+    }
+}
+
+fn item_type_names(item: &NSPasteboardItem) -> Vec<String> {
+    unsafe {
+        item.types()
+            .iter()
+            .map(|ty| ty.to_string())
+            .collect::<Vec<_>>()
+    }
+}
+
+pub fn pasteboard_file_url_ownership(pasteboard: &NSPasteboard) -> FileUrlOwnership {
+    autoreleasepool(|_| unsafe {
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return FileUrlOwnership::None;
+        };
+        let file_url_type = NSPasteboardTypeFileURL.to_string();
+        let item_types: Vec<Vec<String>> =
+            items.iter().map(|item| item_type_names(&item)).collect();
+        classify_pasteboard_item_types(item_types, &file_url_type)
+    })
+}
+
+fn general_pasteboard() -> Option<Id<NSPasteboard>> {
+    unsafe { msg_send_id![NSPasteboard::class(), generalPasteboard] }
+}
+
+pub fn general_pasteboard_file_url_ownership() -> FileUrlOwnership {
+    let Some(pasteboard) = general_pasteboard() else {
+        return FileUrlOwnership::None;
+    };
+    pasteboard_file_url_ownership(&pasteboard)
+}
+
+pub fn pasteboard_inspect_file_urls(pasteboard: &NSPasteboard) -> FileUrlInspection {
+    autoreleasepool(|_| unsafe {
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return FileUrlInspection {
+                ownership: FileUrlOwnership::None,
+                external_urls: vec![],
+            };
+        };
+        let file_url_type = NSPasteboardTypeFileURL.to_string();
+        let mut item_types = Vec::with_capacity(items.len());
+        let mut external_items = Vec::new();
+        for item in items.iter() {
+            let types = item_type_names(&item);
+            let is_external_file = types.iter().any(|ty| ty == &file_url_type)
+                && !types.iter().any(|ty| ty == RUSTDESK_FILE_URL_OWNER_FORMAT);
+            if is_external_file {
+                external_items.push(item);
+            }
+            item_types.push(types);
+        }
+        let ownership = classify_pasteboard_item_types(item_types, &file_url_type);
+        let external_urls = if ownership == FileUrlOwnership::Mixed {
+            let mut urls = Vec::new();
+            for item in external_items {
+                if let Some(url_str) = item.stringForType(NSPasteboardTypeFileURL) {
+                    if let Some(url) = NSURL::URLWithString(&url_str) {
+                        if let Some(path) = url.path() {
+                            urls.push(path.to_string());
+                        }
+                    }
+                }
+            }
+            urls
+        } else {
+            vec![]
+        };
+        FileUrlInspection {
+            ownership,
+            external_urls,
+        }
+    })
+}
+
+pub fn general_pasteboard_inspect_file_urls() -> FileUrlInspection {
+    let Some(pasteboard) = general_pasteboard() else {
+        return FileUrlInspection {
+            ownership: FileUrlOwnership::None,
+            external_urls: vec![],
+        };
+    };
+    pasteboard_inspect_file_urls(&pasteboard)
+}
+
+fn build_lazy_file_url_item(
+    provider: Id<PasteboardFileUrlProvider>,
+) -> Result<Id<NSPasteboardItem>, CliprdrError> {
+    unsafe {
+        let types = NSArray::from_vec(vec![NSString::from_str(
+            &NSPasteboardTypeFileURL.to_string(),
+        )]);
+        let item = NSPasteboardItem::new();
+        if !item.setDataProvider_forTypes(&ProtocolObject::from_id(provider), &types) {
+            return Err(CliprdrError::CommonError {
+                description: "failed to set file url data provider".to_string(),
+            });
+        }
+        // Attach the ownership marker eagerly before writeObjects so watchers
+        // recognize RustDesk items via item.types() without triggering public.file-url.
+        if !item.setString_forType(
+            &NSString::from_str("1"),
+            &NSString::from_str(RUSTDESK_FILE_URL_OWNER_FORMAT),
+        ) {
+            return Err(CliprdrError::CommonError {
+                description: "failed to set file url owner marker".to_string(),
+            });
+        }
+        Ok(item)
+    }
+}
+
+fn write_lazy_file_url_item(
+    pasteboard: &NSPasteboard,
+    provider: Id<PasteboardFileUrlProvider>,
+) -> Result<(), CliprdrError> {
+    let item = build_lazy_file_url_item(provider)?;
+    unsafe {
+        pasteboard.clearContents();
+        if !pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![item]))) {
+            return Err(CliprdrError::CommonError {
+                description: "failed to write objects".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(super) struct PasteObserverInfo {
@@ -287,23 +463,7 @@ impl PasteboardContext {
             },
             tx,
         );
-        unsafe {
-            let types = NSArray::from_vec(vec![NSString::from_str(
-                &NSPasteboardTypeFileURL.to_string(),
-            )]);
-            let item = objc2_app_kit::NSPasteboardItem::new();
-            item.setDataProvider_forTypes(&ProtocolObject::from_id(provider), &types);
-            self.pasteboard.clearContents();
-            if !self
-                .pasteboard
-                .writeObjects(&Id::cast(NSArray::from_vec(vec![item])))
-            {
-                return Err(CliprdrError::CommonError {
-                    description: "failed to write objects".to_string(),
-                });
-            }
-        }
-        Ok(())
+        write_lazy_file_url_item(&self.pasteboard, provider)
     }
 
     fn handle_format_data_response(
@@ -410,9 +570,7 @@ fn handle_paste_result(task_info: &PasteObserverInfo) {
 
 #[inline]
 pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
-    let pasteboard: Option<Id<NSPasteboard>> =
-        unsafe { msg_send_id![NSPasteboard::class(), generalPasteboard] };
-    let Some(pasteboard) = pasteboard else {
+    let Some(pasteboard) = general_pasteboard() else {
         bail!("failed to get general pasteboard");
     };
     let mut observer = PasteObserver::new();
@@ -429,4 +587,201 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
     });
     context.init();
     Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_app_kit::NSPasteboardTypeString;
+
+    fn make_lazy_item(tx: Sender<io::Result<PasteObserverInfo>>) -> Id<NSPasteboardItem> {
+        let provider = create_pasteboard_file_url_provider(
+            PasteObserverInfo {
+                file_descriptor_id: 1,
+                conn_id: 42,
+                source_path: String::new(),
+                target_path: String::new(),
+            },
+            tx,
+        );
+        build_lazy_file_url_item(provider).unwrap()
+    }
+
+    fn make_external_file_item(url: &str) -> Id<NSPasteboardItem> {
+        unsafe {
+            let item = NSPasteboardItem::new();
+            assert!(item.setString_forType(&NSString::from_str(url), NSPasteboardTypeFileURL));
+            item
+        }
+    }
+
+    fn make_text_item(text: &str) -> Id<NSPasteboardItem> {
+        unsafe {
+            let item = NSPasteboardItem::new();
+            assert!(item.setString_forType(&NSString::from_str(text), NSPasteboardTypeString));
+            item
+        }
+    }
+
+    #[test]
+    fn classify_pasteboard_item_types_handles_ownership_variants() {
+        let file_url = "public.file-url";
+        assert_eq!(
+            classify_pasteboard_item_types(
+                [vec![file_url, RUSTDESK_FILE_URL_OWNER_FORMAT]],
+                file_url,
+            ),
+            FileUrlOwnership::RustDeskOnly
+        );
+        assert_eq!(
+            classify_pasteboard_item_types([vec![file_url]], file_url),
+            FileUrlOwnership::None
+        );
+        assert_eq!(
+            classify_pasteboard_item_types(
+                [vec![
+                    "public.utf8-plain-text",
+                    RUSTDESK_FILE_URL_OWNER_FORMAT
+                ]],
+                file_url,
+            ),
+            FileUrlOwnership::None
+        );
+        assert_eq!(
+            classify_pasteboard_item_types([vec![file_url], vec![file_url]], file_url),
+            FileUrlOwnership::None
+        );
+        assert_eq!(
+            classify_pasteboard_item_types(
+                [
+                    vec!["public.utf8-plain-text"],
+                    vec![file_url, RUSTDESK_FILE_URL_OWNER_FORMAT],
+                ],
+                file_url,
+            ),
+            FileUrlOwnership::RustDeskOnly
+        );
+        assert_eq!(
+            classify_pasteboard_item_types(
+                [
+                    vec![file_url, RUSTDESK_FILE_URL_OWNER_FORMAT],
+                    vec![file_url],
+                ],
+                file_url,
+            ),
+            FileUrlOwnership::Mixed
+        );
+    }
+
+    #[test]
+    fn ownership_check_skips_lazy_provider_until_external_read() {
+        autoreleasepool(|_| unsafe {
+            let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+            let (tx, rx) = channel();
+            let provider = create_pasteboard_file_url_provider(
+                PasteObserverInfo {
+                    file_descriptor_id: 7,
+                    conn_id: 9,
+                    source_path: String::new(),
+                    target_path: String::new(),
+                },
+                tx,
+            );
+            write_lazy_file_url_item(&pasteboard, provider).unwrap();
+
+            assert_eq!(
+                pasteboard_file_url_ownership(&pasteboard),
+                FileUrlOwnership::RustDeskOnly
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "ownership inspection must not invoke lazy file-url provider"
+            );
+
+            // An external consumer (e.g., Finder) requesting public.file-url still triggers it.
+            let url = pasteboard
+                .stringForType(NSPasteboardTypeFileURL)
+                .expect("external read should resolve lazy file URL")
+                .to_string();
+            let task_info = rx
+                .try_recv()
+                .expect("external read should notify provider channel")
+                .expect("provider should create placeholder file");
+            assert!(url.ends_with(&task_info.source_path));
+            assert!(Path::new(&task_info.source_path).exists());
+
+            // Marker remains discoverable after AppKit resolves and caches the file URL.
+            assert_eq!(
+                pasteboard_file_url_ownership(&pasteboard),
+                FileUrlOwnership::RustDeskOnly
+            );
+            let items = pasteboard.pasteboardItems().unwrap();
+            assert!(item_type_names(&items.objectAtIndex(0))
+                .iter()
+                .any(|ty| ty == RUSTDESK_FILE_URL_OWNER_FORMAT));
+            std::fs::remove_file(&task_info.source_path).ok();
+        });
+    }
+
+    #[test]
+    fn nspasteboard_multiple_items_and_replacement_preserve_ownership() {
+        autoreleasepool(|_| unsafe {
+            let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+
+            // External files only -> FileUrlOwnership::None
+            pasteboard.clearContents();
+            assert!(pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![
+                make_external_file_item("file:///Users/test/a.txt"),
+                make_external_file_item("file:///Users/test/b.txt"),
+            ]))));
+            assert_eq!(
+                pasteboard_file_url_ownership(&pasteboard),
+                FileUrlOwnership::None
+            );
+
+            // Text item + RustDesk lazy file item -> RustDeskOnly, provider stays untriggered
+            let (tx1, rx1) = channel();
+            pasteboard.clearContents();
+            assert!(pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![
+                make_text_item("hello"),
+                make_lazy_item(tx1),
+            ]))));
+            assert_eq!(
+                pasteboard_inspect_file_urls(&pasteboard),
+                FileUrlInspection {
+                    ownership: FileUrlOwnership::RustDeskOnly,
+                    external_urls: vec![],
+                }
+            );
+            assert!(rx1.try_recv().is_err());
+
+            // Mixed RustDesk lazy file item + external file item -> single snapshot reads only external URL
+            let (tx2, rx2) = channel();
+            pasteboard.clearContents();
+            assert!(pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![
+                make_lazy_item(tx2),
+                make_external_file_item("file:///Users/test/c.txt"),
+            ]))));
+            assert_eq!(
+                pasteboard_inspect_file_urls(&pasteboard),
+                FileUrlInspection {
+                    ownership: FileUrlOwnership::Mixed,
+                    external_urls: vec!["/Users/test/c.txt".to_string()],
+                }
+            );
+            assert!(rx2.try_recv().is_err());
+
+            // Replacing clipboard with plain text clears ownership state
+            pasteboard.clearContents();
+            assert!(
+                pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![make_text_item(
+                    "replaced"
+                ),])))
+            );
+            assert_eq!(
+                pasteboard_file_url_ownership(&pasteboard),
+                FileUrlOwnership::None
+            );
+        });
+    }
 }
