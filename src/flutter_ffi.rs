@@ -728,14 +728,6 @@ pub fn session_submit_text(session_id: SessionID, value: String) -> hbb_common::
         .map_err(|_| hbb_common::anyhow::anyhow!("Connection closed while sending text"))
 }
 
-#[cfg(test)]
-mod mobile_input_tests {
-    #[test]
-    fn submitting_to_a_closed_session_reports_failure() {
-        assert!(super::session_submit_text(super::SessionID::nil(), "hello".into()).is_err());
-    }
-}
-
 // chat_client_mode
 pub fn session_send_chat(session_id: SessionID, text: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
@@ -3238,3 +3230,12 @@ pub mod server_side {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn submitting_to_a_closed_session_reports_failure() {
+        assert!(super::session_submit_text(super::SessionID::nil(), "hello".into()).is_err());
+    }
+}
+
