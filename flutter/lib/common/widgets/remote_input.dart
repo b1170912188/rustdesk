@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
@@ -58,6 +59,18 @@ bool isSpecialHoldDragActive = false;
 // Cache the last focal point to calculate deltas in special hold-drag mode.
 Offset _lastSpecialHoldDragFocalPoint = Offset.zero;
 
+// Without a competing tap, the pan recognizer can win by default as soon
+// as the long press rejects. Absorb the touch unless a gesture claims it.
+class _IgnoredMouseTouch implements GestureArenaMember {
+  const _IgnoredMouseTouch();
+
+  @override
+  void acceptGesture(int pointer) {}
+
+  @override
+  void rejectGesture(int pointer) {}
+}
+
 class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
@@ -102,6 +115,7 @@ class _RawTouchGestureDetectorRegionState
   // `onDoubleTap()` does not provide the position of the tap event.
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
+  Future<void>? _iosPanStart;
   bool _holdDragPressed = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
@@ -118,8 +132,46 @@ class _RawTouchGestureDetectorRegionState
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
+  bool get _useIosTouchFilter =>
+      !isWeb && defaultTargetPlatform == TargetPlatform.iOS && !widget.isCamera;
+
   @override
   Widget build(BuildContext context) {
+    if (_useIosTouchFilter) {
+      final tapDevices = PointerDeviceKind.values.toSet();
+      // A mouse drag must not become the first tap of a hold-drag.
+      final holdDevices = tapDevices.toSet();
+      if (!ffiModel.isPeerMobile) holdDevices.remove(PointerDeviceKind.mouse);
+      // The child listener runs before tap recognition, which can outlast
+      // the mouse filter. Keep long presses and pans eligible.
+      return RawGestureDetector(
+        gestures: makeGestures(context,
+            tapDevices: tapDevices, holdDevices: holdDevices),
+        child: Listener(
+          onPointerDown: (event) {
+            if (event.kind != PointerDeviceKind.touch) return;
+            // Android needs the release for the press sent in onLongPressDown.
+            if (!ffiModel.isPeerMobile && inputModel.shouldIgnoreTouchDown) {
+              // A fast drag can exceed tap slop before onTapDown runs.
+              if (handleTouch) {
+                _lastTapDownDetails = TapDownDetails(
+                    kind: event.kind,
+                    globalPosition: event.position,
+                    localPosition: event.localPosition);
+              }
+              tapDevices.remove(event.kind);
+              holdDevices.remove(event.kind);
+              GestureBinding.instance.gestureArena
+                  .add(event.pointer, const _IgnoredMouseTouch());
+            } else {
+              tapDevices.add(event.kind);
+              holdDevices.add(event.kind);
+            }
+          },
+          child: widget.child,
+        ),
+      );
+    }
     return RawGestureDetector(
       child: widget.child,
       gestures: makeGestures(context),
@@ -354,7 +406,8 @@ class _RawTouchGestureDetectorRegionState
     await inputModel.sendMouse('up', MouseButtons.left);
   }
 
-  onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
+  Future<void> onOneFingerPanStart(
+      BuildContext context, DragStartDetails d) async {
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
     lastDeviceKind = d.kind ?? lastDeviceKind;
@@ -363,8 +416,14 @@ class _RawTouchGestureDetectorRegionState
     }
     if (handleTouch) {
       if (lastTapDownDetails != null) {
-        await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
-            lastTapDownDetails.localPosition.dy);
+        // An ignored finger tap skips onTapUp. Keep the initial move before
+        // pan updates, using the current contact even if it is a stylus.
+        final origin = _useIosTouchFilter &&
+                lastTapDownDetails.kind == PointerDeviceKind.touch &&
+                !ffiModel.isPeerMobile
+            ? _cacheLongPressPosition
+            : lastTapDownDetails.localPosition;
+        await ffi.cursorModel.move(origin.dx, origin.dy);
       }
       if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
         return;
@@ -425,6 +484,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onOneFingerPanEnd(DragEndDetails d) async {
+    // The final move and up can arrive in one packet, before the press.
+    final start = _iosPanStart;
+    _iosPanStart = null;
+    if (start != null) await start;
     _touchModePanStarted = false;
     if (isNotTouchBasedDevice()) {
       return;
@@ -445,6 +508,7 @@ class _RawTouchGestureDetectorRegionState
   // stuck in the "started" state and cause issues such as the Magic Mouse
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
+    _iosPanStart = null;
     _touchModePanStarted = false;
   }
 
@@ -531,7 +595,10 @@ class _RawTouchGestureDetectorRegionState
           }
         };
 
-  makeGestures(BuildContext context) {
+  makeGestures(BuildContext context,
+      {Set<PointerDeviceKind>? tapDevices,
+      Set<PointerDeviceKind>? holdDevices}) {
+    late CustomTouchGestureRecognizer pan;
     return <Type, GestureRecognizerFactory>{
       // Official
       TapGestureRecognizer:
@@ -546,6 +613,7 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
               () => DoubleTapGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = tapDevices
           ..onDoubleTapDown = onDoubleTapDown
           ..onDoubleTap = onDoubleTap;
       }),
@@ -553,7 +621,14 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
               () => LongPressGestureRecognizer(), (instance) {
         instance
-          ..onLongPressDown = onLongPressDown
+          ..onLongPressDown = (d) {
+            // Long press sees the new contact before pan counts it. An echo
+            // must not replace the origin of a finger still tracked by pan.
+            if (tapDevices?.contains(d.kind) == false && pan.pointerCount > 0) {
+              return;
+            }
+            onLongPressDown(d);
+          }
           ..onLongPressUp = onLongPressUp
           ..onLongPress = onLongPress
           ..onLongPressMoveUpdate = onLongPressMoveUpdate;
@@ -563,6 +638,7 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(
               () => HoldTapMoveGestureRecognizer(),
               (instance) => instance
+                ..supportedDevices = holdDevices
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
                 ..onHoldDragCancel = onHoldDragEnd
@@ -571,15 +647,22 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = tapDevices
           ..onDoubleFinerTap = onDoubleFinerTap
           ..onDoubleFinerTapDown = onDoubleFinerTapDown;
       }),
       CustomTouchGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
               () => CustomTouchGestureRecognizer(), (instance) {
-        instance.onOneFingerPanStart =
-            (DragStartDetails d) => onOneFingerPanStart(context, d);
+        final filterMouse = tapDevices != null && !ffiModel.isPeerMobile;
+        pan = instance;
         instance
+          // RawPointerMouseRegion already handles physical mouse drags.
+          ..supportedDevices = filterMouse ? kTouchBasedDeviceKinds : null
+          ..onOneFingerPanStart = (d) {
+            final start = onOneFingerPanStart(context, d);
+            if (filterMouse && handleTouch) _iosPanStart = start;
+          }
           ..onOneFingerPanUpdate = onOneFingerPanUpdate
           ..onOneFingerPanEnd = onOneFingerPanEnd
           ..onOneFingerPanCancel = onOneFingerPanCancel
