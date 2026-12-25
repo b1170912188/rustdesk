@@ -403,6 +403,9 @@ pub struct Connection<'a> {
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
     awaiting_2fa: bool,
+    // A valid credential is not a resumable session until desktop admission succeeds.
+    pending_session_password: Option<String>,
+    pending_session_2fa: bool,
     trusted_device: Option<crate::trusted_devices::host::Attempt>,
     keyboard: bool,
     clipboard: bool,
@@ -628,6 +631,8 @@ impl Connection<'_> {
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
+            pending_session_password: None,
+            pending_session_2fa: false,
             trusted_device: None,
             // Defer display enumeration until login succeeds. Monitor login replaces this
             // with the primary index returned with the refreshed display snapshot.
@@ -814,6 +819,8 @@ impl Connection<'_> {
                     match data {
                         ipc::Data::Authorize => {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+                            conn.pending_session_password = None;
+                            conn.pending_session_2fa = false;
                             conn.trusted_device = None;
                             conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
@@ -1998,7 +2005,10 @@ impl Connection<'_> {
         if self.authorized {
             return true;
         }
-        if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
+        if self.require_2fa.is_some()
+            && !self.from_switch
+            && (self.pending_session_password.is_some() || !self.is_recent_session(true))
+        {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
                 let bot = match bot {
@@ -2050,15 +2060,6 @@ impl Connection<'_> {
             return false;
         }
         self.lr.trusted_device_v2_token.clear();
-        self.authorized = true;
-        self.unauthorized_id = None;
-        // One-time means gone once it has let a peer in, not once that peer
-        // leaves. This session's later logins come in on the password the
-        // session remembers, so they are not affected.
-        password::update_temporary_password();
-        // Releases the budget `check_id_whitelist` charges against this address: only a peer
-        // that got this far proved more than a self-reported id.
-        self.clear_id_whitelist_failures();
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.is_port_forward() {
@@ -2070,13 +2071,55 @@ impl Connection<'_> {
         } else {
             (0, AuthConnType::Remote)
         };
-        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
+        self.authed_conn_id = match raii::AuthedConnID::try_new(
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
-        ));
+        ) {
+            Ok(id) => Some(id),
+            Err(raii::DesktopBusy::SameSession) => {
+                // The host's dead-link timeout is also the resumption timeout. A verified
+                // retry may keep its existing password alive, but must never install a new one.
+                if let Some(s) = SESSIONS.lock().unwrap().get(&self.session_key()) {
+                    if !s.random_password.is_empty()
+                        && self.validate_password_plain(&s.random_password)
+                    {
+                        *s.last_recv_time.lock().unwrap() = Instant::now();
+                    }
+                }
+                // A lost transport can outlive the controller's reconnect timer. CloseReason
+                // is retryable, whereas a login error would stop the controller's recovery.
+                let mut misc = Misc::new();
+                misc.set_close_reason("Please try later".into());
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.send_before_close(msg).await;
+                return false;
+            }
+            Err(raii::DesktopBusy::OtherSession) => {
+                self.send_login_error_before_close("Connection not allowed")
+                    .await;
+                return false;
+            }
+        };
+        self.authorized = true;
+        self.unauthorized_id = None;
+        if self.pending_session_password.is_some() || self.pending_session_2fa {
+            raii::AuthedConnID::update_or_insert_session(
+                self.session_key(),
+                self.pending_session_password.take(),
+                Some(self.pending_session_2fa),
+            );
+        }
+        // One-time means gone once it has let a peer in, not once that peer
+        // leaves. This session's later logins come in on the password the
+        // session remembers, so they are not affected.
+        password::update_temporary_password();
+        // Releases the budget `check_id_whitelist` charges against this address: only a peer
+        // that got this far proved more than a self-reported id.
+        self.clear_id_whitelist_failures();
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2817,11 +2860,15 @@ impl Connection<'_> {
             let password = password::temporary_password();
             if self.validate_password_plain(&password) {
                 self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
-                raii::AuthedConnID::update_or_insert_session(
-                    self.session_key(),
-                    Some(password),
-                    Some(false),
-                );
+                if self.lr.union.is_none() {
+                    self.pending_session_password = Some(password);
+                } else {
+                    raii::AuthedConnID::update_or_insert_session(
+                        self.session_key(),
+                        Some(password),
+                        Some(false),
+                    );
+                }
                 self.check_update_temporary_password(true);
                 return true;
             }
@@ -2950,6 +2997,8 @@ impl Connection<'_> {
     }
 
     fn reset_session_scope_for_login(&mut self) {
+        self.pending_session_password = None;
+        self.pending_session_2fa = false;
         self.file_transfer = None;
         self.view_camera = false;
         self.terminal = false;
@@ -3308,7 +3357,11 @@ impl Connection<'_> {
                         if let Some(attempt) = self.trusted_device.as_mut() {
                             attempt.enroll = tfa.trust_this_device;
                         }
-                        raii::AuthedConnID::set_session_2fa(self.session_key());
+                        if self.lr.union.is_none() {
+                            self.pending_session_2fa = true;
+                        } else {
+                            raii::AuthedConnID::set_session_2fa(self.session_key());
+                        }
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
@@ -5644,7 +5697,9 @@ impl Connection<'_> {
         //
         // We can add a (Vec<conn_id>, input device) to avoid this.
         // But it's not necessary now and we have to consider two audio services(client, server).
-        crate::audio_service::set_voice_call_input_device(None, true);
+        if self.authorized {
+            crate::audio_service::set_voice_call_input_device(None, true);
+        }
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         if lock
             && self.lock_after_session_end
@@ -7249,6 +7304,11 @@ mod raii {
 
     pub struct AuthedConnID(i32, AuthConnType);
 
+    pub(super) enum DesktopBusy {
+        SameSession,
+        OtherSession,
+    }
+
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
             c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
@@ -7265,23 +7325,38 @@ mod raii {
                 .any(|c| Self::is_newer_session_remote(c, id, key))
         }
 
-        pub fn new(
+        pub(super) fn try_new(
             conn_id: i32,
             conn_type: AuthConnType,
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
-        ) -> Self {
+        ) -> Result<Self, DesktopBusy> {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            AUTHED_CONNS.lock().unwrap().push(AuthedConn {
-                conn_id,
-                conn_type,
-                session_key,
-                sender,
-                printer,
-            });
+            let exclusive = conn_type == AuthConnType::Remote
+                && Config::get_bool_option(keys::OPTION_ALLOW_ONLY_ONE_REMOTE_SESSION);
+            {
+                // Admission and insertion must be atomic even for simultaneous logins.
+                let mut conns = AUTHED_CONNS.lock().unwrap();
+                if exclusive {
+                    let mut remotes = conns.iter().filter(|c| c.conn_type == AuthConnType::Remote);
+                    if remotes.any(|c| c.session_key == session_key) {
+                        return Err(DesktopBusy::SameSession);
+                    }
+                    if conns.iter().any(|c| c.conn_type == AuthConnType::Remote) {
+                        return Err(DesktopBusy::OtherSession);
+                    }
+                }
+                conns.push(AuthedConn {
+                    conn_id,
+                    conn_type,
+                    session_key,
+                    sender,
+                    printer,
+                });
+            }
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -7294,7 +7369,7 @@ mod raii {
                     .unwrap()
                     .on_connection_open(conn_id);
             }
-            Self(conn_id, conn_type)
+            Ok(Self(conn_id, conn_type))
         }
 
         fn check_wake_lock() {
@@ -8360,6 +8435,90 @@ mod test {
             Connection::scoped_login_option(AuthConnType::FileTransfer, &option);
         assert!(scoped.is_none());
         assert_eq!(violation, Some("login.option"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "run alone with an isolated RustDesk profile and display (e.g. xvfb-run)"]
+    async fn only_one_remote_session_over_tcp() {
+        use hbb_common::protobuf::Message as _;
+
+        async fn login(
+            server: &ServerPtr,
+            id: u64,
+            password: &str,
+            files: bool,
+        ) -> (Stream, tokio::task::JoinHandle<()>, Message) {
+            let (host, mut peer, addr) = stalled_incoming().await;
+            let server = server.clone();
+            let task = tokio::spawn(async move {
+                crate::server::create_tcp_connection(server, host, addr, false, Default::default())
+                    .await
+                    .unwrap();
+            });
+            loop {
+                let frame = peer.next_timeout(10000).await.unwrap().unwrap();
+                let reply = Message::parse_from_bytes(&frame).unwrap();
+                if reply.has_login_response() || reply.misc().has_close_reason() {
+                    return (peer, task, reply);
+                }
+                if reply.has_hash() {
+                    let hash = reply.hash();
+                    let salted = Sha256::new()
+                        .chain_update(password)
+                        .chain_update(&hash.salt);
+                    let proof = Sha256::new()
+                        .chain_update(salted.finalize())
+                        .chain_update(&hash.challenge);
+                    let mut lr = LoginRequest {
+                        username: "127.0.0.1".into(),
+                        my_id: (100000000 + id).to_string(),
+                        session_id: id,
+                        version: VERSION.to_owned(),
+                        password: proof.finalize().to_vec().into(),
+                        ..Default::default()
+                    };
+                    if files {
+                        lr.set_file_transfer(FileTransfer::new());
+                    }
+                    peer.send(&msg(|m| m.set_login_request(lr))).await.unwrap();
+                }
+            }
+        }
+
+        *config::APP_NAME.write().unwrap() = format!("RustDesk-test-{}", std::process::id());
+        let key = keys::OPTION_ALLOW_ONLY_ONE_REMOTE_SESSION;
+        Config::set_option(key.into(), "Y".into());
+        let server = crate::server::new_for_test();
+        let original = password::temporary_password();
+        let (first, task, reply) = login(&server, 1, &original, false).await;
+        assert!(reply.login_response().has_peer_info());
+        let current = password::temporary_password();
+        let (_, _, busy) = login(&server, 2, &current, false).await;
+        assert_eq!(busy.login_response().error(), "Connection not allowed");
+        assert!(password::temporary_password() == current);
+        let (_, _, retry) = login(&server, 1, &original, false).await;
+        assert!(retry.misc().has_close_reason());
+        assert!(crate::client::check_if_retry(
+            "error",
+            "Connection Error",
+            retry.misc().close_reason(),
+            false,
+        ));
+        // File transfer can still log in and rotates the password the refused peer used.
+        let (_files, _, reply) = login(&server, 3, &current, true).await;
+        assert!(reply.login_response().has_peer_info());
+        drop(first);
+        timeout(5000, task).await.unwrap().unwrap();
+        let (_, _, stale) = login(&server, 2, &current, false).await;
+        assert_eq!(
+            stale.login_response().error(),
+            crate::client::LOGIN_MSG_PASSWORD_WRONG
+        );
+        let (_resumed, _, reply) = login(&server, 1, &original, false).await;
+        assert!(reply.login_response().has_peer_info());
+        Config::set_option(key.into(), "N".into());
+        let (_, _, reply) = login(&server, 4, &password::temporary_password(), false).await;
+        assert!(reply.login_response().has_peer_info());
     }
 
     #[test]
