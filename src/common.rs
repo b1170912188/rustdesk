@@ -1317,7 +1317,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    "https://rustdesk.cndlib.cn".to_owned()
 }
 
 #[inline]
@@ -1330,7 +1330,7 @@ pub fn is_public(url: &str) -> bool {
         return false;
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    host == "rustdesk.com" || host.ends_with(".rustdesk.com")
+    host == "rustdesk.cndlib.cn" || host.ends_with(".rustdesk.cndlib.cn")
 }
 
 pub fn get_tcp_punch_enabled() -> bool {
@@ -3275,12 +3275,12 @@ mod tests {
 
     #[test]
     fn test_is_public_matches_rustdesk_root_domain() {
-        assert!(is_public("rustdesk.com/"));
-        assert!(is_public("rustdesk.com:21117"));
-        assert!(is_public("api.rustdesk.com:21117"));
-        assert!(!is_public("hello-rustdesk.com"));
-        assert!(!is_public("api.rustdesk.com.evil.test"));
-        assert!(!is_public("https://rustdesk.com@evil.test"));
+        assert!(is_public("rustdesk.cndlib.cn/"));
+        assert!(is_public("rustdesk.cndlib.cn:21117"));
+        assert!(is_public("rustdesk.cndlib.cn:21117"));
+        assert!(!is_public("rustdesk.cndlib.cn"));
+        assert!(!is_public("rustdesk.cndlib.cn"));
+        assert!(!is_public("https://rustdesk.cndlib.cn"));
     }
 
     #[test]
@@ -3294,28 +3294,28 @@ mod tests {
     #[test]
     fn test_should_use_tcp_proxy_for_api_url() {
         assert!(should_use_tcp_proxy_for_api_url(
-            "https://admin.example.com/api/login",
-            "https://admin.example.com"
+            "https://rustdesk.cndlib.cn/api/login",
+            "https://rustdesk.cndlib.cn"
         ));
         assert!(should_use_tcp_proxy_for_api_url(
-            "https://admin.example.com:21114/api/login",
-            "https://admin.example.com"
+            "https://rustdesk.cndlib.cn:21114/api/login",
+            "https://rustdesk.cndlib.cn"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
-            "https://api.telegram.org/bot123/sendMessage",
-            "https://admin.example.com"
+            "https://rustdesk.cndlib.cn/bot123/sendMessage",
+            "https://rustdesk.cndlib.cn"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
-            "https://admin.rustdesk.com/api/login",
-            "https://admin.rustdesk.com"
+            "https://rustdesk.cndlib.cn/api/login",
+            "https://rustdesk.cndlib.cn"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
-            "https://admin.example.com/api/login",
+            "https://rustdesk.cndlib.cn/api/login",
             "not a url"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
             "not a url",
-            "https://admin.example.com"
+            "https://rustdesk.cndlib.cn"
         ));
     }
 
